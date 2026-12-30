@@ -12,6 +12,7 @@ import pytest
 import yaml
 
 pytest.importorskip("harbor")
+from dirhash import dirhash  # noqa: E402
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "scripts"))
 import make_mcp_tool_task as maker  # noqa: E402
@@ -59,11 +60,13 @@ def test_every_client_gets_the_same_servers(task, tmp_path):
 def test_task_boundaries(task):
     config = task[1].config
     assert config.verifier.environment_mode.value == "separate" and config.agent.user == "1001:1001"
+    assert task[1].checksum == dirhash(task[0], "sha256")
     assert "/app/output/answer.txt" in task[1].instruction and "http" not in task[1].instruction
     services = yaml.safe_load((task[0] / "environment/docker-compose.yaml").read_text())["services"]
     assert services["main"]["volumes"] == ["exchange:/workspace-share"]
     for name in ("plant", "records"):
         service = services[f"{name}-mcp"]
+        assert service["environment"]["AOB_TRIAL_ID"] == "${COMPOSE_PROJECT_NAME}"
         assert service["user"] == config.agent.user
         assert "image" not in service  # Compose must scope the fixture tags to this trial.
         assert f"{name}-audit:/audit/{name}" in service["volumes"]

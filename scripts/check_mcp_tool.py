@@ -29,6 +29,8 @@ import time
 import uuid
 from pathlib import Path
 
+from dirhash import dirhash
+
 ROOT = Path(__file__).resolve().parents[1]
 sys.path[:0] = [str(ROOT / "scripts"), str(ROOT / "src")]
 from make_mcp_tool_task import make_task  # noqa: E402
@@ -55,7 +57,7 @@ LOCAL = ([f"catalogue.{s}" for s in [*TOOLS, *BUILT_IN]] + [f"schema.{s}" for s 
          + [f"call.{s}.{t}" for s in TOOLS for t in TOOLS[s] if TOOLS[s][t] != "fault"] + [f"behaviour.{b}" for b in BEHAVIOUR])
 AGENTS = {"oracle": ("oracle", 1), "nop": ("nop", 0), "terminal": ("terminal_check:TerminalCheck", 1)}
 EXPECTED_SENSOR = "P1-MOTOR-TEMP"
-SENSOR_COUNT = 5
+EXPECTED_SENSORS = {"P1-FLOW", "P1-IN-PRES", "P1-MOTOR-TEMP", "P1-OUT-PRES", "P1-VIB"}
 # built under their own names, so that a check never replaces an image that is in use
 IMAGES = [("assetopsbench/runtime:base", "assetopsbench/runtime:mcp-tool-check", "runtime/base/Dockerfile"),
           ("assetopsbench/agent:mcp-tool", "assetopsbench/agent:mcp-tool-check", "runtime/mcp_tool/Dockerfile")]
@@ -109,7 +111,7 @@ def check_artifacts(folder, run, row):
     elif check.startswith("harbor."):
         agent = check.split(".")[1]
         trial = find_trial(folder, agent)
-        current = trial_checks(trial, agent, AGENTS[agent][1])
+        current = trial_checks(trial, agent, run)
         files = current.pop("files")
         need(type(row.get("reward")) in (float, int), "invalid recorded reward")
         need(all(type(n) is int for n in row["calls"].values()), "invalid recorded calls")
@@ -469,14 +471,14 @@ def run_harbor(run, harbor):
     run.info["images"] = before
     # no model is used, so provider keys are not passed on
     env = {k: v for k, v in os.environ.items() if not k.endswith(("_API_KEY", "_AUTH_TOKEN"))} | {"PYTHONPATH": str(ROOT / "runtime/mcp_tool")}
-    for agent, (option, reward) in AGENTS.items():  # one after another: Harbor builds each trial's images under the same names
+    for agent, (option, _) in AGENTS.items():  # one after another: Harbor builds each trial's images under the same names
         with run.check(f"harbor.{agent}") as note:
             with (run.folder / f"harbor-{agent}.log").open("w") as out:
                 code = subprocess.run([harbor, "run", "-p", str(run.folder / "task"), "-a", option, "--jobs-dir", str(run.folder / "jobs"), "--job-name", agent,
                                        "--extra-instruction-path", str(ROOT / "runtime/mcp_tool/environment-note.md"),
                                        "--n-concurrent", "1", "--n-attempts", "1", "--max-retries", "0"], env=env, stdout=out, stderr=out).returncode
             need(code == 0, f"exit {code}")
-            note.update(trial_checks(find_trial(run.folder, agent), agent, reward))
+            note.update(trial_checks(find_trial(run.folder, agent), agent, run.info))
     with run.check("harbor.images") as note:
         after = {n: image(n) for n in names}
         check_images(after)
@@ -490,7 +492,7 @@ def find_trial(folder, agent):
     return trials[0]
 
 
-def audit_calls(directory, server, client):
+def audit_calls(directory, server, client, trial_id):
     """Require one matching completion per start, including discovery requests."""
     started = directory / "requests_started.jsonl"
     finished = directory / "requests.jsonl"
@@ -503,25 +505,43 @@ def audit_calls(directory, server, client):
 
     starts, ends = events(started), events(finished)
     need(starts.keys() == ends.keys(), f"{server}: unmatched requests")
-    calls = []
+    calls, sensors = [], []
     for start in sorted(starts.values(), key=lambda r: (r["started_ns"], r["seq"])):
         request_id = start["request_id"]
         end = ends[request_id]
         need(request_id and all(end[k] == v for k, v in start.items()), f"{server}: inconsistent audit logs")
+        need(start["trial_id"] == trial_id, f"{server}: audit log from another trial")
         need(start["server"] == server and start["client"] == "mcp-tool" and start["client_version"] == client,
              f"{server}: unexpected server or client")
         need(end["outcome"] == "returned" and end["ended_ns"] >= start["started_ns"], f"{server}: incomplete request")
         if start["kind"] == "call":
             calls.append((start["tool"], end["is_error"]))
+            if start["tool"] == "read_sensor":
+                sensors.append(start["arguments"]["sensor"])
         else:
             need(start["kind"] == "discovery" and end["is_error"] is False, f"{server}: invalid discovery")
+    if server == "plant":
+        need(len(sensors) == len(EXPECTED_SENSORS) and set(sensors) == EXPECTED_SENSORS,
+             "plant: expected exactly one read per sensor")
     return calls, [started, finished]
 
 
-def trial_checks(trial, agent, reward):
+def trial_checks(trial, agent, run):
     result = json.loads((trial / "result.json").read_text())
-    need(result["trial_name"] == trial.name and result["config"]["agent"]["name"] == AGENTS[agent][0], "wrong trial or agent")
-    need(Path(result["task_id"]["path"]).parts[-2:] == (trial.parents[2].name, "task"), "task from another run")
+    option, reward = AGENTS[agent]
+    agent_name = "mcp-tool-terminal-check" if agent == "terminal" else agent
+    need(result["trial_name"] == trial.name and result["config"]["agent"]["name"] == option
+         and result["agent_info"]["name"] == agent_name, "wrong trial or agent")
+    task = trial.parents[2] / "task"
+    need(Path(result["task_id"]["path"]).parts[-2:] == (task.parent.name, task.name), "task from another run")
+    # Harbor 0.25 uses dirhash for Task.checksum. The generated fixture has no excluded files.
+    need(result["task_name"] == task.name and result["task_checksum"] == dirhash(task, "sha256"),
+         "wrong task name or checksum")
+    need(result["verifier_environment_mode"] == "separate", "expected a separate verifier")
+    timestamp = datetime.datetime.fromisoformat
+    # During collection the overall run is still in progress.
+    need(timestamp(run["started"]) <= timestamp(result["started_at"]) <= timestamp(result["finished_at"])
+         <= timestamp(run.get("finished", now())), "invalid trial timing")
     need(result["exception_info"] is None, "Harbor reported an exception")
     got = result["verifier_result"]["rewards"]["reward"]
     reward_file = trial / "verifier/reward.txt"
@@ -546,12 +566,14 @@ def trial_checks(trial, agent, reward):
         files += [answer, notes]
         stored = [json.loads(x) for x in notes.read_text().splitlines()]
         computed = int(answer.read_text().strip() == EXPECTED_SENSOR and stored == [{"id": "inspection", "text": EXPECTED_SENSOR}])
-        expected = {"plant": [("list_sensors", False)] + [("read_sensor", False)] * SENSOR_COUNT, "records": [("add_note", False)]}
+        expected = {"plant": [("list_sensors", False)] + [("read_sensor", False)] * len(EXPECTED_SENSORS), "records": [("add_note", False)]}
         if agent == "terminal":
             expected["records"].insert(0, ("no_such_tool", True))
         client = client_version()
+        # Harbor uses the lowercased trial name plus __env as its Compose project.
+        trial_id = f"{trial.name.lower()}__env"
         for server, planned in expected.items():
-            actual, logs = audit_calls(artifacts / "audit" / server, server, client)
+            actual, logs = audit_calls(artifacts / "audit" / server, server, client, trial_id)
             need(actual == planned, f"{server}: unexpected calls or outcomes")
             calls[server] = len(actual)
             files += logs

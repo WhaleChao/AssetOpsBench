@@ -6,6 +6,7 @@ from importlib.metadata import version
 from pathlib import Path
 
 import pytest
+from dirhash import dirhash
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path[:0] = [str(ROOT / "scripts"), str(ROOT / "runtime/mcp_tool")]
@@ -19,7 +20,8 @@ HASHES = {"a": "1"}
 def write(folder, rows, parts=("local",), **changes):
     folder.mkdir()
     task = maker.make_task(folder / "task", [x[:2] for x in checker.IMAGES])
-    run = {"run_id": folder.name, "parts": list(parts), "sources": HASHES, "finished": "now",
+    run = {"run_id": folder.name, "parts": list(parts), "sources": HASHES,
+           "started": "2026-01-01T00:00:00Z", "finished": "2026-01-01T00:10:00Z",
            "task": checker.task_hashes(task), "client": checker.client_version(), "sdk": version("mcp"), **changes}
     (folder / "run.json").write_text(json.dumps(run))
     write_rows(folder / "evidence.jsonl", rows)
@@ -36,10 +38,14 @@ def rows(run="r1", checks=None):
 
 def make_trial(folder, agent):
     option, reward = checker.AGENTS[agent]
-    trial = folder / "jobs" / agent / "task__trial"
+    trial = folder / "jobs" / agent / f"task__{agent.title()}"
     (trial / "verifier").mkdir(parents=True)
     (trial / "verifier/reward.txt").write_text(str(reward))
     result = {"trial_name": trial.name, "config": {"agent": {"name": option}}, "task_id": {"path": str(folder / "task")},
+              "agent_info": {"name": "mcp-tool-terminal-check" if agent == "terminal" else agent},
+              "task_name": "task", "task_checksum": dirhash(folder / "task", "sha256"),
+              "started_at": "2026-01-01T00:01:00Z", "finished_at": "2026-01-01T00:02:00Z",
+              "verifier_environment_mode": "separate",
               "exception_info": None, "verifier_result": {"rewards": {"reward": float(reward)}}}
     (trial / "result.json").write_text(json.dumps(result))
     manifest = []
@@ -53,8 +59,12 @@ def make_trial(folder, agent):
         for server, tools in {"plant": ["list_sensors"] + ["read_sensor"] * 5,
                               "records": ["no_such_tool", "add_note"] if agent == "terminal" else ["add_note"]}.items():
             directory = trial / "artifacts/audit" / server
-            events = [{"server": server, "kind": "call", "tool": tool, "request_id": str(i), "started_ns": i, "seq": i,
+            events = [{"server": server, "trial_id": f"task__{agent}__env", "kind": "call", "tool": tool,
+                       "request_id": str(i), "started_ns": i, "seq": i,
                        "client": "mcp-tool", "client_version": checker.client_version()} for i, tool in enumerate(tools)]
+            if server == "plant":
+                for event, sensor in zip(events[1:], sorted(checker.EXPECTED_SENSORS, reverse=True), strict=True):
+                    event["arguments"] = {"sensor": sensor}
             write_rows(directory / "requests_started.jsonl", events)
             write_rows(directory / "requests.jsonl", [{**e, "ended_ns": e["started_ns"] + 1, "outcome": "returned",
                                                       "is_error": e["tool"] == "no_such_tool"} for e in events])
@@ -73,9 +83,10 @@ def full_run(tmp_path):
     (folder / "build.log").write_text("built\n")
     controls = {r["check"]: r for r in evidence}
     controls["harbor.images"].update(images=images, files=checker.file_hashes(folder, [folder / "build.log"]))
-    for agent, (_, reward) in checker.AGENTS.items():
+    run = json.loads((folder / "run.json").read_text())
+    for agent in checker.AGENTS:
         trial = make_trial(folder, agent)
-        result = checker.trial_checks(trial, agent, reward)
+        result = checker.trial_checks(trial, agent, run)
         result["files"] = checker.file_hashes(folder, result["files"])
         controls[f"harbor.{agent}"].update(result)
     write_rows(folder / "evidence.jsonl", evidence)
@@ -114,9 +125,9 @@ def test_image_identities_must_be_complete_and_unchanged(full_run, key):
 
 @pytest.mark.parametrize("path", [
     "task", "task/environment/mcp/servers.json", "task/task.toml", "build.log",
-    "jobs/oracle/task__trial/artifacts/audit", "jobs/nop/task__trial/artifacts/audit/records",
-    "jobs/nop/task__trial/artifacts/manifest.json", "jobs/oracle/task__trial/artifacts/audit/plant/requests_started.jsonl",
-    "jobs/terminal/task__trial/artifacts/audit/records/requests.jsonl", "jobs/terminal/task__trial/agent/terminal.txt",
+    "jobs/oracle/task__Oracle/artifacts/audit", "jobs/nop/task__Nop/artifacts/audit/records",
+    "jobs/nop/task__Nop/artifacts/manifest.json", "jobs/oracle/task__Oracle/artifacts/audit/plant/requests_started.jsonl",
+    "jobs/terminal/task__Terminal/artifacts/audit/records/requests.jsonl", "jobs/terminal/task__Terminal/agent/terminal.txt",
 ])
 def test_required_files_and_directories_cannot_disappear(full_run, path):
     (full_run / path).rename(full_run / "held-aside")
@@ -130,9 +141,9 @@ def test_judge_derives_required_files_and_diagnostics(full_run, change):
     if change.startswith("remove_manifest"):
         del oracle["files"]
         if change.endswith("and_reward"):
-            (full_run / "jobs/oracle/task__trial/verifier/reward.txt").unlink()
+            (checker.find_trial(full_run, "oracle") / "verifier/reward.txt").unlink()
     elif change == "omit_audit_hash":
-        del oracle["files"]["jobs/oracle/task__trial/artifacts/audit/plant/requests_started.jsonl"]
+        del oracle["files"]["jobs/oracle/task__Oracle/artifacts/audit/plant/requests_started.jsonl"]
     elif change == "mixed_id":
         oracle["run_id"] = "other"
     elif change == "calls":
@@ -159,10 +170,54 @@ def test_rehashing_bad_evidence_does_not_restore_a_pass(full_run, agent, path, o
     file = checker.find_trial(full_run, agent) / path
     assert old in file.read_text()
     file.write_text(file.read_text().replace(old, new))
+    rehash(full_run, agent, [file])
+    assert checker.judge(full_run, HASHES)[0] == "FAILED"
+
+
+def rehash(full_run, agent, files):
     evidence = checker.evidence_rows(full_run)
     control = next(r for r in evidence if r["check"] == f"harbor.{agent}")
-    control["files"].update(checker.file_hashes(full_run, [file]))
+    control["files"].update(checker.file_hashes(full_run, files))
     write_rows(full_run / "evidence.jsonl", evidence)
+
+
+@pytest.mark.parametrize("key,value", [
+    ("task_checksum", "0" * 64), ("task_name", "other"), ("agent_info", {"name": "nop"}),
+    ("verifier_environment_mode", "shared"), ("finished_at", None), ("finished_at", "invalid"),
+    ("started_at", "2026-01-01T00:03:00Z"), ("finished_at", "2026-01-01T00:11:00Z"),
+])
+def test_rehashed_trial_must_match_the_run(full_run, key, value):
+    path = checker.find_trial(full_run, "terminal") / "result.json"
+    result = json.loads(path.read_text())
+    result[key] = value
+    path.write_text(json.dumps(result))
+    rehash(full_run, "terminal", [path])
+    assert checker.judge(full_run, HASHES)[0] == "FAILED"
+
+
+@pytest.mark.parametrize("server,change", [
+    ("plant", "wrong trial"), ("records", "wrong trial"), ("plant", "missing trial"),
+    ("plant", "duplicate sensor"), ("plant", "unknown sensor"), ("plant", "missing sensor"),
+])
+def test_paired_rehashed_audit_logs_must_match_trial_and_sensor_set(full_run, server, change):
+    directory = checker.find_trial(full_run, "terminal") / "artifacts/audit" / server
+    files = list(directory.glob("requests*.jsonl"))
+    for path in files:
+        events = [json.loads(line) for line in path.read_text().splitlines()]
+        if change == "wrong trial":
+            for event in events:
+                event["trial_id"] = "task__oracle__env"
+        elif change == "missing trial":
+            del events[0]["trial_id"]
+        elif change == "duplicate sensor":
+            for event in events[1:]:
+                event["arguments"]["sensor"] = "P1-FLOW"
+        elif change == "unknown sensor":
+            events[1]["arguments"]["sensor"] = "P2-FLOW"
+        else:
+            del events[1]["arguments"]
+        write_rows(path, events)
+    rehash(full_run, "terminal", files)
     assert checker.judge(full_run, HASHES)[0] == "FAILED"
 
 
@@ -177,14 +232,14 @@ def test_audit_reconciles_by_id_and_start_time(full_run):
     path = directory / "requests_started.jsonl"
     rows = [json.loads(x) for x in path.read_text().splitlines()]
     write_rows(path, reversed(rows))
-    calls, _ = checker.audit_calls(directory, "records", checker.client_version())
+    calls, _ = checker.audit_calls(directory, "records", checker.client_version(), "task__terminal__env")
     assert calls == [("no_such_tool", True), ("add_note", False)]
     write_rows(path, rows[:1])
     with pytest.raises(AssertionError, match="unmatched"):
-        checker.audit_calls(directory, "records", checker.client_version())
+        checker.audit_calls(directory, "records", checker.client_version(), "task__terminal__env")
     write_rows(path, [*rows, rows[0]])
     with pytest.raises(AssertionError, match="duplicate"):
-        checker.audit_calls(directory, "records", checker.client_version())
+        checker.audit_calls(directory, "records", checker.client_version(), "task__terminal__env")
 
 
 def test_configuration_bound_to_generated_task_even_if_rehashed(full_run):
@@ -303,7 +358,7 @@ def test_synthetic_task(tmp_path):
     peaks = {s: max(fixture_server.readings(s)) for s in fixture_server.SENSORS}
     scope = {"__name__": "verify"}
     exec((t / "tests/verify.py").read_text(), scope)
-    assert len(means) == checker.SENSOR_COUNT
+    assert set(means) == checker.EXPECTED_SENSORS
     assert max(means, key=means.get) == checker.EXPECTED_SENSOR == scope["EXPECTED"] != max(peaks, key=peaks.get)
     (tmp_path / "app/output").mkdir(parents=True); (tmp_path / "state").mkdir()
     assert scope["reward"](tmp_path) == 0

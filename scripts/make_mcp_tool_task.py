@@ -22,7 +22,9 @@ SERVICE = '''  {name}-mcp:
     security_opt: ["no-new-privileges:true"]
     read_only: true
     tmpfs: [/tmp]
-    environment: {{FIXTURE_LOG: /audit/{name}/requests.jsonl}}
+    environment:
+      FIXTURE_LOG: /audit/{name}/requests.jsonl
+      AOB_TRIAL_ID: "${{COMPOSE_PROJECT_NAME}}"
     networks: [agent]
     volumes: ["exchange:/workspace-share", "{name}-audit:/audit/{name}"{state}]
     healthcheck:

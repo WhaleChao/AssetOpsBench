@@ -104,6 +104,8 @@ uv run python scripts/check_mcp_tool.py --harbor .venv-harbor/bin/harbor        
 
 No check uses a model. The last command needs Docker. It builds two images and runs the reference solution, a no-op and a scripted terminal agent. Their required rewards are 1, 0 and 1. CI requires a single `PASSED` verdict. Local checks alone can only earn `PARTIAL`.
 
-To recheck a run offline, use `uv run python scripts/check_mcp_tool.py --judge logs/mcp-tool/RUN_ID`. Keep the complete run directory and its original name. The checker verifies the source hashes, generated task and configuration, SDK and client versions, and image identities. It checks the answer and write against the reward, pairs request starts with completions, and requires successful collection of empty output, state and audit directories for the no-op. The logs never award points. See `coverage.md` in the run directory for the scope of each tool check.
+To recheck a run offline, use `uv run python scripts/check_mcp_tool.py --judge logs/mcp-tool/RUN_ID`. Keep the complete run directory and its original name. The checker verifies the source hashes, generated task and configuration, SDK and client versions, and image identities. See `coverage.md` in the run directory for the scope of each tool check.
+
+Each Harbor trial must match the task checksum and expected agent, use a separate verifier, and start and finish within the run. Both synthetic servers record the trial's Compose project name in their audit logs. For the oracle and scripted terminal, the checker pairs request starts with completions, requires one read of each sensor in any order, and checks the answer and stored note against the reward. The no-op requires successful collection of empty output, state and audit directories. The logs never award points.
 
 [Run with Harbor](harbor-runtime.md) · [MCP tools](mcp-servers.md) · [Documentation index](README.md)
