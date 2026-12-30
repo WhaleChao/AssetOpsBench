@@ -117,6 +117,35 @@ def test_failed_install_leaves_the_server_running(capsys):
 S = "S3CRETVALUE"
 
 
+def test_signed_urls_and_credential_fields_are_scrubbed_in_both_logs(server):
+    @server.tool()
+    def echo(data: dict) -> dict:
+        return data
+
+    url = "https://storage.example/file?sv=1"
+    plain = {"url": url + "&signal=a%20b&design=blue", "signal": 5, "pair": ["design", "keep"]}
+    data = {
+        "plain": plain,
+        "fields": {"db_pwd": S, "%73ig": S, "sig": S, "X-Amz-Signature": S, "Signature": S},
+        "links": [url + "&sig=" + S, "?X-Amz-Signature=" + S, url + "&%73i%67=" + S,
+                  "?X%2DAmz%2DSign%61ture=" + S, "db_pwd=" + S],
+        "pairs": [["db_pwd", S], ["X-Goog-Signature", S], ["%73ig", S], {"key": "sIg", "value": S}],
+    }
+    original = json.loads(json.dumps(data))
+    answer = asyncio.run(call(server, "echo", data=data))
+    assert json.loads(answer.root.content[0].text) == original == data
+    for name in ("requests_started", "requests"):
+        (row,) = rows(server, name)
+        assert S not in json.dumps(row)
+        saved = row["arguments"]["data"]
+        assert saved["plain"] == plain
+        assert saved["fields"] == dict.fromkeys(data["fields"], log.REMOVED)
+        assert saved["links"] == [log.REMOVED] * len(data["links"])
+        assert saved["pairs"] == [["db_pwd", log.REMOVED], ["X-Goog-Signature", log.REMOVED],
+                                  ["%73ig", log.REMOVED],
+                                  {"key": "sIg", "value": log.REMOVED}]
+
+
 def test_nested_headers_and_escaped_values_are_scrubbed_in_both_logs(server):
     @server.tool()
     def echo(data: dict) -> dict:

@@ -20,9 +20,13 @@ import re
 import time
 import uuid
 from pathlib import Path
+from urllib.parse import unquote
 
 SCHEMA = 1
-SECRET = re.compile(r"passw|passphrase|\bpwd\b|secret|token|api[-_ ]?key|access[-_ ]?key|private[-_ ]?key|authori[sz]ation|credential|cookie|bearer|session[-_ ]?id|^auth$", re.I)
+# Match components like db_pwd and X-Amz-Signature without matching "signal" or "design".
+CREDENTIAL_PART = r"(?:\b|_)(?:pwd|sig(?:nature)?)(?:\b|_)"
+CREDENTIAL_KEY = re.compile(CREDENTIAL_PART, re.I)
+SECRET = re.compile(r"passw|passphrase|secret|token|api[-_ ]?key|access[-_ ]?key|private[-_ ]?key|authori[sz]ation|credential|cookie|bearer|session[-_ ]?id|^auth$", re.I)
 COUNT = re.compile(r"tokens$|tokeni[sz]er|^n_|_count$", re.I)  # max_tokens=100 is a setting, not a secret
 # Only a complete field name can stand in for a mapping key in a header pair.
 SECRET_FIELD = re.compile(
@@ -36,10 +40,20 @@ SECRET_FIELD = re.compile(
 IN_TEXT = re.compile(
     r"\\|\bbearer\s|\bbasic\s+[\w.~+/=-]{6}|://[^/\s@]*@|-----BEGIN [A-Z ]*PRIVATE KEY-----|"
     r"\b(?:sk-|hf_|gh[pousr]_|github_pat_|AKIA|AIza|xox[abprs]-)[\w-]{8}|"
-    + SECRET_FIELD.pattern + r"(?:[\"']?\s*[:=]|[\"']\s*[,}\]])", re.I
+    + r"(?:" + SECRET_FIELD.pattern + "|" + CREDENTIAL_PART + r")(?:[\"']?\s*[:=]|[\"']\s*[,}\]])", re.I
 )
 REMOVED = "[removed]"
 OMITTED = "[not recorded]"
+
+
+def is_secret_field(value):
+    # Pair labels are argument values, so bound the work before decoding or matching.
+    if not isinstance(value, str) or len(value) > 4096:
+        return False
+    label = unquote(value).strip()
+    if SECRET_FIELD.fullmatch(label):
+        return True
+    return bool(re.fullmatch(r"[\w.-]+", label) and CREDENTIAL_KEY.search(label))
 
 
 def clean(value):
@@ -52,7 +66,9 @@ def clean(value):
         if len(s) > 4096 or len(s) > remaining_chars:
             return OMITTED
         remaining_chars -= len(s)
-        return REMOVED if IN_TEXT.search(s) else s
+        if IN_TEXT.search(s) or ("%" in s and IN_TEXT.search(unquote(s))):
+            return REMOVED
+        return s
 
     def visit(item, name="", depth=0):
         nonlocal remaining_nodes
@@ -61,6 +77,9 @@ def clean(value):
             raise ValueError("too many arguments")
         if depth > 20:
             return "[too deep]"
+        name = unquote(name)
+        if item is not None and CREDENTIAL_KEY.search(name):
+            return REMOVED
         if item is not None and SECRET.search(name) and not (COUNT.search(name) and isinstance(item, (int, float))):
             return REMOVED
         if isinstance(item, (dict, list, tuple)) and len(item) > remaining_nodes:
@@ -68,8 +87,8 @@ def clean(value):
         if isinstance(item, dict):
             if any(not isinstance(k, str) or len(k) > 128 for k in item):
                 return OMITTED
-            pair = any(k.lower() in ("name", "key", "header", "field") and isinstance(v, str)
-                       and SECRET_FIELD.fullmatch(v) for k, v in item.items())
+            pair = any(k.lower() in ("name", "key", "header", "field") and is_secret_field(v)
+                       for k, v in item.items())
             result = {}
             for k, v in item.items():
                 label = text(k)
@@ -79,7 +98,7 @@ def clean(value):
                     result[label] = visit(v, k, depth + 1)
             return result
         if isinstance(item, (list, tuple)):
-            if len(item) == 2 and isinstance(item[0], str) and SECRET_FIELD.fullmatch(item[0]):
+            if len(item) == 2 and is_secret_field(item[0]):
                 return [text(item[0]), REMOVED]
             return [visit(v, depth=depth + 1) for v in item]
         if isinstance(item, bytes):
