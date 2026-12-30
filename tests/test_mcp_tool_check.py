@@ -23,6 +23,10 @@ def write(folder, rows, parts=("local",), **changes):
     run = {"run_id": folder.name, "parts": list(parts), "sources": HASHES,
            "started": "2026-01-01T00:00:00Z", "finished": "2026-01-01T00:10:00Z",
            "task": checker.task_hashes(task), "client": checker.client_version(), "sdk": version("mcp"), **changes}
+    run["local"] = make_local(folder)
+    for row in rows:
+        if row["check"].startswith("catalogue."):
+            row["tools"] = sorted(checker.TOOLS.get(row["check"].split(".")[1], ["sample"]))
     (folder / "run.json").write_text(json.dumps(run))
     write_rows(folder / "evidence.jsonl", rows)
     return folder
@@ -34,6 +38,36 @@ def write_rows(path, rows):
 
 def rows(run="r1", checks=None):
     return [{"run_id": run, "check": c, "passed": True, "files": {}} for c in (checks or checker.LOCAL)]
+
+
+def make_local(folder):
+    local = folder / "local"
+    local.mkdir()
+    tools = {"plant": ["list_sensors", "read_sensor", "export_sensor", "change_setpoint"],
+             "records": ["add_note", "get_notes", "file_digest"], "fault": ["slow"]}
+    more = {"plant": ["read_sensor", "export_sensor"], "records": ["file_digest"] * 2 + ["add_notes", "get_notes"],
+            "fault": ["slow"] * 3 + ["write_and_stop"], "brand_new": ["get_notes"]}
+    for name in [*tools, *checker.BUILT_IN, "brand_new"]:
+        events = []
+        for client in ("mcp", "mcp-tool"):
+            actions = [] if name == "brand_new" else [None, *tools.get(name, [])]
+            if client == "mcp-tool":
+                actions.extend(more.get(name, []))
+            for tool in actions:
+                event = {"trial_id": folder.name, "server": "records" if name == "brand_new" else name,
+                         "client": client, "client_version": checker.client_version(), "request_id": str(len(events)),
+                         "started_ns": 1, "kind": "call" if tool else "discovery"}
+                if tool:
+                    event["tool"] = tool
+                if tool == "write_and_stop":
+                    event["arguments"] = {"note_id": "lost"}
+                events.append(event)
+        write_rows(local / f"{name}_started.jsonl", events)
+        write_rows(local / f"{name}.jsonl", [{**e, "ended_ns": 2, "outcome": "returned"}
+                                            for e in reversed(events) if e.get("tool") != "write_and_stop"])
+    write_rows(local / "notes.jsonl", [{"id": "a", "text": "Grüße\n\"x\""}] * 2 +
+               [{"id": "lost", "text": "written before the server stopped"}])
+    return checker.file_hashes(folder, local.glob("*.jsonl"))
 
 
 def make_trial(folder, agent):
@@ -98,7 +132,7 @@ def test_local_run_is_only_partial_and_full_run_passes(tmp_path, full_run):
     assert checker.judge(full_run, HASHES) == ("PASSED", [])
 
 
-@pytest.mark.parametrize("key", ["client", "sdk", "images", "task"])
+@pytest.mark.parametrize("key", ["client", "sdk", "images", "task", "local"])
 def test_metadata_must_be_present(full_run, key):
     path = full_run / "run.json"
     info = json.loads(path.read_text())
@@ -124,6 +158,7 @@ def test_image_identities_must_be_complete_and_unchanged(full_run, key):
 
 
 @pytest.mark.parametrize("path", [
+    "local", "local/notes.jsonl", "local/fault_started.jsonl", "local/brand_new.jsonl", "local/wo.jsonl",
     "task", "task/environment/mcp/servers.json", "task/task.toml", "build.log",
     "jobs/oracle/task__Oracle/artifacts/audit", "jobs/nop/task__Nop/artifacts/audit/records",
     "jobs/nop/task__Nop/artifacts/manifest.json", "jobs/oracle/task__Oracle/artifacts/audit/plant/requests_started.jsonl",
@@ -132,6 +167,49 @@ def test_image_identities_must_be_complete_and_unchanged(full_run, key):
 def test_required_files_and_directories_cannot_disappear(full_run, path):
     (full_run / path).rename(full_run / "held-aside")
     assert checker.judge(full_run, HASHES)[0] == "FAILED"
+
+
+def test_empty_catalogue_fails(full_run):
+    evidence = checker.evidence_rows(full_run)
+    next(r for r in evidence if r["check"] == "catalogue.wo")["tools"] = []
+    write_rows(full_run / "evidence.jsonl", evidence)
+    assert checker.judge(full_run, HASHES)[0] == "FAILED"
+
+
+@pytest.mark.parametrize("case", ["missing pair", "wrong run", "duplicate call", "missing log", "extra completion",
+                                  "missing write", "extra write", "different text", "altered bytes"])
+def test_local_evidence_is_checked_independently(full_run, case):
+    local = full_run / "local"
+    starts, ends, notes = [local / f for f in ("fault_started.jsonl", "fault.jsonl", "notes.jsonl")]
+    def read(file):
+        return [json.loads(line) for line in file.read_text().splitlines()]
+    if case == "missing pair":
+        write_rows(starts, read(starts)[:-2] + read(starts)[-1:])
+        write_rows(ends, read(ends)[1:])
+    elif case == "wrong run":
+        for path in (starts, ends):
+            write_rows(path, [{**e, "trial_id": "other"} for e in read(path)])
+    elif case == "duplicate call":
+        write_rows(starts, read(starts) + [{**read(starts)[-1], "request_id": "extra"}])
+    elif case == "missing log":
+        ends.unlink()
+    elif case == "extra completion":
+        write_rows(ends, read(ends) + [{**read(starts)[-1], "ended_ns": 2, "outcome": "returned"}])
+    elif case == "missing write":
+        write_rows(notes, read(notes)[:-1])
+    elif case == "extra write":
+        write_rows(notes, read(notes) + read(notes)[-1:])
+    elif case == "different text":
+        write_rows(notes, read(notes)[:-1] + [{"id": "lost", "text": "wrong"}])
+    elif case == "altered bytes":
+        ends.write_text(" " + ends.read_text())
+    if case != "altered bytes":
+        path = full_run / "run.json"
+        info = json.loads(path.read_text())
+        info["local"] = checker.file_hashes(full_run, local.glob("*.jsonl"))
+        path.write_text(json.dumps(info))
+    verdict, problems = checker.judge(full_run, HASHES)
+    assert verdict == "FAILED" and any("invalid local evidence" in p for p in problems)
 
 
 @pytest.mark.parametrize("change", ["remove_manifest", "remove_manifest_and_reward", "calls", "reward", "mixed_id", "omit_audit_hash"])

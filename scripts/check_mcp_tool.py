@@ -27,6 +27,7 @@ import sys
 import tempfile
 import time
 import uuid
+from collections import Counter
 from pathlib import Path
 
 from dirhash import dirhash
@@ -100,11 +101,65 @@ def check_images(images):
     need(len({data["id"] for data in images.values()}) == len(IMAGES), "duplicate image identities")
 
 
+def check_local_evidence(folder, run):
+    """Reconcile the retained SDK and CLI requests with the fixed synthetic checks."""
+    local = folder / "local"
+    notes = local / "notes.jsonl"
+    files = [notes]
+    # Each ordinary fixture tool is called once by the SDK and once by the CLI.
+    # The remaining CLI calls exercise the behaviour checks.
+    extra = {
+        "plant": ["read_sensor", "export_sensor"],
+        "records": ["file_digest", "file_digest", "add_notes", "get_notes"],
+        "fault": ["slow", "slow", "slow", "write_and_stop"],
+        "brand_new": ["get_notes"],
+    }
+    for name in [*TOOLS, *BUILT_IN, "brand_new"]:
+        started, finished = local / f"{name}_started.jsonl", local / f"{name}.jsonl"
+        files.extend([started, finished])
+        starts, ends = audit_events(started), audit_events(finished)
+        server = "records" if name == "brand_new" else name
+        calls, discovery = Counter(), set()
+        for request_id, event in starts.items():
+            client = event["client"]
+            need(event["trial_id"] == run["run_id"] and event["server"] == server, f"{name}: wrong run or server")
+            need(client == "mcp" or (client == "mcp-tool" and event["client_version"] == run["client"]),
+                 f"{name}: unexpected client")
+            if event["kind"] == "discovery":
+                discovery.add(client)
+            else:
+                need(event["kind"] == "call", f"{name}: unknown request kind")
+                calls[client, event["tool"]] += 1
+            if name == "fault" and event.get("tool") == "write_and_stop":
+                need(request_id not in ends and event["arguments"] == {"note_id": "lost"}, "expected interrupted write")
+                continue
+            end = ends.pop(request_id)
+            need(all(end[k] == v for k, v in event.items()) and end["outcome"] == "returned"
+                 and end["ended_ns"] >= event["started_ns"], f"{name}: inconsistent audit logs")
+        need(not ends, f"{name}: unmatched completions")
+        if name != "brand_new":
+            need(discovery == {"mcp", "mcp-tool"}, f"{name}: missing discovery")
+        ordinary = [tool for tool, kind in TOOLS.get(name, {}).items() if kind != "fault"]
+        expected = Counter((client, tool) for client in ("mcp", "mcp-tool") for tool in ordinary)
+        expected.update(("mcp-tool", tool) for tool in extra.get(name, []))
+        need(calls == expected, f"{name}: unexpected call counts")
+    stored = [json.loads(line) for line in notes.read_text().splitlines()]
+    need(stored == [{"id": "a", "text": "Grüße\n\"x\""}] * 2 + [{"id": "lost", "text": "written before the server stopped"}],
+         "expected the SDK and CLI notes and exactly one interrupted write")
+    need(run["local"] == file_hashes(folder, files), "local evidence missing or changed")
+
+
 def check_artifacts(folder, run, row):
     """Derive mandatory paths from the control, never from the submitted manifest."""
     check = row["check"]
     files = []
-    if check == "harbor.images":
+    if check.startswith("catalogue."):
+        name = check.split(".")[1]
+        tools = row["tools"]
+        need(isinstance(tools, list) and tools and all(isinstance(t, str) and t for t in tools)
+             and tools == sorted(set(tools)), "empty or invalid catalogue")
+        need(name not in TOOLS or set(tools) == set(TOOLS[name]), "unexpected fixture catalogue")
+    elif check == "harbor.images":
         check_images(run["images"])
         need(row.get("images") == run["images"], "image identities differ before and after the trials")
         files = [folder / "build.log"]
@@ -160,6 +215,10 @@ def judge(folder, hashes=None):
             problems.append("generated task or configuration missing or changed")
     except (OSError, ValueError) as exc:
         problems.append(f"unreadable source or task: {exc}")
+    try:
+        check_local_evidence(folder, run)
+    except (AssertionError, OSError, ValueError, KeyError, TypeError, AttributeError) as exc:
+        problems.append(f"invalid local evidence: {exc}")
     want, seen = LOCAL + (HARBOR if "harbor" in parts else []), {}
     for r in rows:
         if r.get("run_id") != folder.name:
@@ -243,7 +302,8 @@ def free_port():
 
 class Servers:
     """MCP servers on this machine, on loopback only."""
-    def __init__(self, folder):
+    def __init__(self, folder, run_id):
+        self.run_id = run_id
         self.folder, self.running, self.ports = folder, {}, {}
         for d in ("state", "share", "logs"):
             (folder / d).mkdir()
@@ -251,7 +311,7 @@ class Servers:
     def start(self, name, command, wait=60):
         port = self.ports.setdefault(name, free_port())
         env = {**os.environ, "PYTHONPATH": str(ROOT / "src"), "FIXTURE_STATE": str(self.folder / "state"), "FIXTURE_SHARE": str(self.folder / "share"),
-               "FIXTURE_LOG": str(self.log(name))}
+               "FIXTURE_LOG": str(self.log(name)), "AOB_TRIAL_ID": self.run_id}
         with (self.folder / f"logs/{name}.txt").open("a") as out:
             self.running[name] = subprocess.Popen([sys.executable, *command, "--port", str(port)], env=env, stdout=out, stderr=out, cwd=self.folder)
         end = time.monotonic() + wait
@@ -325,7 +385,7 @@ async def all_tools(session):
 
 def run_local(run):
     with tempfile.TemporaryDirectory(prefix="mcp-tool-") as tmp:
-        s = Servers(Path(tmp))
+        s = Servers(Path(tmp), run.id)
         try:
             local_checks(run, s)
         finally:
@@ -334,6 +394,10 @@ def run_local(run):
             kept.mkdir(mode=0o700)
             for f in (Path(tmp) / "logs").iterdir():
                 shutil.copy(f, kept / f.name)  # preserve the restricted audit file permissions
+            notes = s.folder / "state/notes.jsonl"
+            if notes.is_file():
+                shutil.copy(notes, kept / notes.name)
+            run.info["local"] = file_hashes(run.folder, sorted(kept.glob("*.jsonl")))
 
 
 def local_checks(run, s):
@@ -492,18 +556,19 @@ def find_trial(folder, agent):
     return trials[0]
 
 
+def audit_events(path):
+    rows = [json.loads(line) for line in path.read_text().splitlines()]
+    by_id = {r["request_id"]: r for r in rows}
+    need(len(rows) == len(by_id) and rows and all(by_id), f"{path.name}: empty log or missing or duplicate request IDs")
+    return by_id
+
+
 def audit_calls(directory, server, client, trial_id):
     """Require one matching completion per start, including discovery requests."""
     started = directory / "requests_started.jsonl"
     finished = directory / "requests.jsonl"
 
-    def events(path):
-        rows = [json.loads(line) for line in path.read_text().splitlines()]
-        by_id = {r["request_id"]: r for r in rows}
-        need(len(rows) == len(by_id) and rows, f"{server}: empty log or duplicate request IDs")
-        return by_id
-
-    starts, ends = events(started), events(finished)
+    starts, ends = audit_events(started), audit_events(finished)
     need(starts.keys() == ends.keys(), f"{server}: unmatched requests")
     calls, sensors = [], []
     for start in sorted(starts.values(), key=lambda r: (r["started_ns"], r["seq"])):

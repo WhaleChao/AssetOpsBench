@@ -106,6 +106,8 @@ No check uses a model. The last command needs Docker. It builds two images and r
 
 To recheck a run offline, use `uv run python scripts/check_mcp_tool.py --judge logs/mcp-tool/RUN_ID`. Keep the complete run directory and its original name. The checker verifies the source hashes, generated task and configuration, SDK and client versions, and image identities. See `coverage.md` in the run directory for the scope of each tool check.
 
+The checker requires the nine servers' paired audit logs and the synthetic `notes.jsonl` in `local/`. It verifies their hashes, matches requests to the run, checks SDK and CLI call counts, and confirms that the interrupted write stored exactly one note. The `.txt` console logs are optional diagnostics.
+
 Each Harbor trial must match the task checksum and expected agent, use a separate verifier, and start and finish within the run. Both synthetic servers record the trial's Compose project name in their audit logs. For the oracle and scripted terminal, the checker pairs request starts with completions, requires one read of each sensor in any order, and checks the answer and stored note against the reward. The no-op requires successful collection of empty output, state and audit directories. The logs never award points.
 
 [Run with Harbor](harbor-runtime.md) · [MCP tools](mcp-servers.md) · [Documentation index](README.md)
