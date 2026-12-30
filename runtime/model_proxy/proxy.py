@@ -145,40 +145,48 @@ class ModelProxy(BaseHTTPRequestHandler):
                 "User-Agent": "assetopsbench-model-proxy",
             },
         )
-        headers = {}
         try:
             with _opener.open(request, timeout=self.settings["timeout"]) as response:
                 status, data = response.status, response.read()
         except urllib.error.HTTPError as error:
-            if 300 <= error.code < 400:
+            # Provider diagnostics can quote the key in an encoded form.
+            # Close the response without reading or forwarding its body.
+            with error:
+                status = error.code
+                retry_after = error.headers.get("Retry-After", "")
+            if 300 <= status < 400:
                 return self.fail(502, "the provider sent a redirect", row)
-            status, data = error.code, error.read()
-            if error.headers.get("Retry-After"):
-                headers["Retry-After"] = error.headers["Retry-After"]
+            headers = {}
+            if retry_after.isascii() and retry_after.isdigit():
+                headers["Retry-After"] = retry_after
+            return self.fail(
+                status, f"provider request failed (HTTP {status})", row, headers
+            )
         except TimeoutError:
             return self.fail(504, "the provider did not answer in time", row)
         except OSError as error:
             if isinstance(getattr(error, "reason", None), TimeoutError):
                 return self.fail(504, "the provider could not be reached in time", row)
             return self.fail(502, "the provider could not be reached", row)
-        # An error message may quote the key.
         data = data.replace(key.encode(), b"[REDACTED]")
         row["status"] = status
         try:
             answer = json.loads(data)
+            if answer.get("error") is not None:
+                return self.fail(502, "the provider returned an error", row)
             row["usage"] = answer.get("usage")
             row["finish_reasons"] = [c.get("finish_reason") for c in answer["choices"]]
         except (ValueError, AttributeError, KeyError, TypeError):
             pass
-        self.reply(status, data, headers)
+        self.reply(status, data)
 
-    def fail(self, status, reason, row=None):
+    def fail(self, status, reason, row=None, headers=None):
         if row is not None:
             row.update(status=status, reason=reason)
         # The request body may be unread, so this connection cannot be used again.
         self.close_connection = True
         error = {"message": f"model proxy: {reason}", "type": "model_proxy_error"}
-        self.reply(status, json.dumps({"error": error}).encode())
+        self.reply(status, json.dumps({"error": error}).encode(), headers)
 
     def reply(self, status, data, headers=None):
         self.send_response(status)

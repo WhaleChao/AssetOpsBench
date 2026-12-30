@@ -145,10 +145,31 @@ def test_size_limit(setup, monkeypatch):
     assert setup.received == []
 
 
-def test_provider_errors_pass_through_without_the_key(setup):
+def test_provider_errors_preserve_status_and_retry_delay_only(setup):
     setup.answer = (429, {"Retry-After": "7"}, f"bad key {KEY}".encode())
     status, data, headers = setup.call(REQUEST)
-    assert (status, data, headers["Retry-After"]) == (429, b"bad key [REDACTED]", "7")
+    assert (status, headers["Retry-After"]) == (429, "7")
+    assert json.loads(data)["error"] == {
+        "message": "model proxy: provider request failed (HTTP 429)",
+        "type": "model_proxy_error",
+    }
+    assert setup.rows(1)[0]["status"] == 429
+
+
+@pytest.mark.parametrize(
+    ("upstream_status", "expected_status"), [(401, 401), (200, 502)]
+)
+def test_provider_error_never_exposes_escaped_key(
+    setup, upstream_status, expected_status
+):
+    body = json.dumps({"error": {"message": f"bad key {KEY}"}}).replace("-", r"\u002d")
+    assert KEY not in body and KEY in json.loads(body)["error"]["message"]
+    setup.answer = (upstream_status, {"Retry-After": KEY}, body.encode())
+    status, data, headers = setup.call(REQUEST)
+    assert status == expected_status
+    assert "Retry-After" not in headers
+    assert KEY not in str(json.loads(data))
+    assert KEY not in str(setup.rows(1))
 
 
 def test_redirects_are_not_followed(setup):
